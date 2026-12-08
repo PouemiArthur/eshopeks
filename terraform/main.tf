@@ -39,12 +39,18 @@ module "eks" {
   enable_cluster_creator_admin_permissions = true
 
   addons = {
-    coredns                = {}
+    coredns                = { resolve_conflicts_on_create = "OVERWRITE" }
     kube-proxy             = {}
     vpc-cni                = { before_compute = true }
     eks-pod-identity-agent = { before_compute = true }
-    aws-ebs-csi-driver     = {} # needed for postgres PVC (policy attached to node role below)
-    metrics-server         = {} # needed for the HPA
+    aws-ebs-csi-driver     = {
+      resolve_conflicts_on_create = "OVERWRITE"
+      resolve_conflicts_on_update = "OVERWRITE"
+
+    } # needed for postgres PVC (policy attached to node role below)
+    metrics-server         = { 
+      resolve_conflicts_on_create = "OVERWRITE"
+    } # needed for the HPA
   }
 
   eks_managed_node_groups = {
