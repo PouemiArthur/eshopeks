@@ -1,0 +1,203 @@
+name: ecomm-eks
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [deploy, destroy]
+        default: deploy
+
+permissions:
+  id-token: write # GitHub OIDC -> AWS
+  contents: read
+
+concurrency:
+  group: ecomm-eks
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  CLUSTER_NAME: ${{ vars.CLUSTER_NAME }}
+  APP_HOST: ${{ vars.APP_HOST }}
+  LBC_CHART_VERSION: "1.13.0" # must match var.lbc_version (app v2.13.0)
+  TF_VAR_region: ${{ vars.AWS_REGION }}
+  TF_VAR_cluster_name: ${{ vars.CLUSTER_NAME }}
+  TF_VAR_hosted_zone_name: ${{ vars.HOSTED_ZONE_NAME }}
+  TF_VAR_app_host: ${{ vars.APP_HOST }}
+  TF_VAR_certificate_domain: ${{ vars.CERT_DOMAIN }}
+
+jobs:
+  # ------------------------------------------------------------ 1. infra
+  infra:
+    if: ${{ github.event.inputs.action != 'destroy' }}
+    runs-on: ubuntu-latest
+    outputs:
+      vpc_id: ${{ steps.out.outputs.vpc_id }}
+      lbc_role_arn: ${{ steps.out.outputs.lbc_role_arn }}
+      acm_arn: ${{ steps.out.outputs.acm_arn }}
+      zone_id: ${{ steps.out.outputs.zone_id }}
+      ecr_registry: ${{ steps.out.outputs.ecr_registry }}
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - name: Init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=ecomm/eks.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}"
+      - run: terraform validate
+      - run: terraform apply -auto-approve
+      - name: Outputs
+        id: out
+        run: |
+          for k in vpc_id lbc_role_arn acm_arn zone_id ecr_registry; do
+            echo "$k=$(terraform output -raw $k)" >> "$GITHUB_OUTPUT"
+          done
+
+  # ------------------------------------------------------------ 2. build, scan, push
+  images:
+    needs: infra
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { name: backend,  context: ./backend,  build_args: "" }
+          - { name: frontend, context: ./frontend, build_args: "--build-arg VITE_API_BASE_URL=/api" }
+    env:
+      IMAGE: ${{ needs.infra.outputs.ecr_registry }}/ecomm-${{ matrix.name }}:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build
+        run: docker build ${{ matrix.build_args }} -t "$IMAGE" ${{ matrix.context }}
+      - name: Trivy scan (fails on fixable HIGH/CRITICAL)
+        # pin to a verified release / full commit SHA
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: ${{ env.IMAGE }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Push
+        run: docker push "$IMAGE"
+
+  # ------------------------------------------------------------ 3. deploy
+  deploy:
+    needs: [infra, images]
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY: ${{ needs.infra.outputs.ecr_registry }}
+      BACKEND_IMAGE: ${{ needs.infra.outputs.ecr_registry }}/ecomm-backend:${{ github.sha }}
+      FRONTEND_IMAGE: ${{ needs.infra.outputs.ecr_registry }}/ecomm-frontend:${{ github.sha }}
+      ACM_ARN: ${{ needs.infra.outputs.acm_arn }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: kubeconfig
+        run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Install AWS Load Balancer Controller
+        run: |
+          helm repo add eks https://aws.github.io/eks-charts
+          helm repo update
+          helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
+            --version "$LBC_CHART_VERSION" -n kube-system \
+            --set clusterName="$CLUSTER_NAME" \
+            --set region="$AWS_REGION" \
+            --set vpcId="${{ needs.infra.outputs.vpc_id }}" \
+            --set serviceAccount.create=true \
+            --set serviceAccount.name=aws-load-balancer-controller \
+            --set "serviceAccount.annotations.eks\.amazonaws\.com/role-arn=${{ needs.infra.outputs.lbc_role_arn }}" \
+            --wait --timeout 5m
+
+      - name: Secrets + DB init scripts
+        run: |
+          kubectl create secret generic postgres-secret \
+            --from-literal=POSTGRES_PASSWORD='${{ secrets.POSTGRES_PASSWORD }}' \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl create secret generic backend-secret \
+            --from-literal=JWT_SECRET='${{ secrets.JWT_SECRET }}' \
+            --from-literal=REFRESH_TOKEN_SECRET='${{ secrets.REFRESH_TOKEN_SECRET }}' \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl create configmap postgres-init \
+            --from-file=backend/src/db/migrations \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apply manifests
+        run: |
+          for f in postgres redis backend frontend ingress; do
+            envsubst '${BACKEND_IMAGE} ${FRONTEND_IMAGE} ${APP_HOST} ${ACM_ARN}' < k8s/$f.yaml | kubectl apply -f -
+          done
+          kubectl rollout status statefulset/postgres --timeout=300s
+          for d in redis backend frontend; do kubectl rollout status deployment/$d --timeout=300s; done
+
+      - name: Point Route 53 at the ALB
+        run: |
+          for i in $(seq 1 30); do
+            ALB=$(kubectl get ingress ecomm -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            [ -n "$ALB" ] && break
+            sleep 10
+          done
+          [ -n "$ALB" ] || { echo "ALB never appeared"; exit 1; }
+          ALB_ZONE=$(aws elbv2 describe-load-balancers \
+            --query "LoadBalancers[?DNSName=='$ALB'].CanonicalHostedZoneId | [0]" --output text)
+          cat > change.json <<JSON
+          {"Changes":[{"Action":"UPSERT","ResourceRecordSet":{"Name":"$APP_HOST","Type":"A",
+            "AliasTarget":{"HostedZoneId":"$ALB_ZONE","DNSName":"$ALB","EvaluateTargetHealth":true}}}]}
+          JSON
+          aws route53 change-resource-record-sets \
+            --hosted-zone-id "${{ needs.infra.outputs.zone_id }}" --change-batch file://change.json
+          echo "https://$APP_HOST  ->  $ALB"
+
+  # ------------------------------------------------------------ manual teardown
+  destroy:
+    if: ${{ github.event.inputs.action == 'destroy' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - name: Remove ALB + EBS volumes created from inside the cluster
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION" || exit 0
+          kubectl delete ingress ecomm --ignore-not-found --wait=true || true
+          kubectl delete statefulset postgres --ignore-not-found || true
+          kubectl delete pvc --all --ignore-not-found || true
+          sleep 60   # let the controller delete the ALB / security groups
+      - name: Destroy
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=ecomm/eks.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}"
+          terraform destroy -auto-approve
