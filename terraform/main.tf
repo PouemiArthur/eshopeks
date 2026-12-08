@@ -51,7 +51,7 @@ module "eks" {
     spot = {
       ami_type       = "AL2023_x86_64_STANDARD"
       capacity_type  = "SPOT"
-      instance_types = ["t3.medium", "t3a.medium"]
+      instance_types = ["t3.medium", "t3.small"]
 
       min_size     = 2
       max_size     = 4
