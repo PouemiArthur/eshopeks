@@ -134,8 +134,6 @@ data "aws_route53_zone" "this" {
   private_zone = false
 }
 
-data "aws_acm_certificate" "this" {
-  domain      = var.certificate_domain
-  statuses    = ["ISSUED"]
-  most_recent = true
+variable "acm_arn" { 
+  type = string 
 }
