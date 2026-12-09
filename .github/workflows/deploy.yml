@@ -3,7 +3,7 @@ name: ecomm-eks
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md"]
+    paths-ignore: ["**.md", "k8s/**", "clusters/**"]
   workflow_dispatch:
     inputs:
       action:
@@ -115,6 +115,9 @@ jobs:
       BACKEND_IMAGE: ${{ needs.infra.outputs.ecr_registry }}/ecomm-backend:${{ github.sha }}
       FRONTEND_IMAGE: ${{ needs.infra.outputs.ecr_registry }}/ecomm-frontend:${{ github.sha }}
       ACM_ARN: ${{ needs.infra.outputs.acm_arn }}
+    permissions:
+      id-token: write
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: aws-actions/configure-aws-credentials@v4
@@ -152,13 +155,31 @@ jobs:
             --from-file=backend/src/db/migrations \
             --dry-run=client -o yaml | kubectl apply -f -
 
-      - name: Apply manifests
+      - name: Cluster variables for Flux
         run: |
-          for f in postgres redis backend frontend ingress; do
-            envsubst '${BACKEND_IMAGE} ${FRONTEND_IMAGE} ${APP_HOST} ${ACM_ARN}' < k8s/$f.yaml | kubectl apply -f -
+          kubectl create namespace flux-system --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n flux-system create configmap cluster-vars \
+            --from-literal=APP_HOST="$APP_HOST" --from-literal=ACM_ARN="$ACM_ARN" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Commit new image tags (Flux rolls them out)
+        run: |
+          cd k8s
+          kustomize edit set image \
+            ecomm-backend="$REGISTRY/ecomm-backend:${{ github.sha }}" \
+            ecomm-frontend="$REGISTRY/ecomm-frontend:${{ github.sha }}"
+          cd ..
+          git config user.name "github-actions"; git config user.email "actions@github.com"
+          git commit -am "deploy ${{ github.sha }}" || echo "nothing to commit"
+          git pull --rebase origin main && git push origin HEAD:main
+          kubectl -n flux-system annotate gitrepository/flux-system \
+            reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite
+          for i in $(seq 1 30); do
+            kubectl get deploy backend -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -q "${{ github.sha }}" && break
+            sleep 10
           done
-          kubectl rollout status statefulset/postgres --timeout=300s
-          for d in redis backend frontend; do kubectl rollout status deployment/$d --timeout=300s; done
+          kubectl rollout status deploy/backend --timeout=300s
+          kubectl rollout status deploy/frontend --timeout=300s
 
       - name: Point Route 53 at the ALB
         run: |
