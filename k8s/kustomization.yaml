@@ -10,7 +10,7 @@ resources:
 images:
 - name: ecomm-backend
   newName: 009806198748.dkr.ecr.eu-north-1.amazonaws.com/ecomm-backend
-  newTag: 91cf8d6e6549622e41b3199e0d9d8aaf9dad0bf2
+  newTag: 88e551ce35aab28913f05e0cf4f42d5deac074e4
 - name: ecomm-frontend
   newName: 009806198748.dkr.ecr.eu-north-1.amazonaws.com/ecomm-frontend
-  newTag: 91cf8d6e6549622e41b3199e0d9d8aaf9dad0bf2
+  newTag: 88e551ce35aab28913f05e0cf4f42d5deac074e4
