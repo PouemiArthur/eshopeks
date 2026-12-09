@@ -16,7 +16,7 @@ export default function Navbar() {
   return (
     <header className="navbar">
       <div className="navbar-inner">
-        <Link to="/" className="brand">Shopfront</Link>
+        <Link to="/" className="brand">ShopNDT</Link>
         <nav className="nav-links">
           <Link to="/">Catalog</Link>
           <Link to="/cart">Cart{itemCount > 0 ? ` (${itemCount})` : ''}</Link>
