@@ -1,11 +1,16 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: default
-resources: [postgres.yaml, redis.yaml, backend.yaml, frontend.yaml, ingress.yaml]
+resources:
+- postgres.yaml
+- redis.yaml
+- backend.yaml
+- frontend.yaml
+- ingress.yaml
 images:
 - name: ecomm-backend
   newName: 009806198748.dkr.ecr.eu-north-1.amazonaws.com/ecomm-backend
-  newTag: placeholder   # the pipeline overwrites this on every deploy
+  newTag: f060823ddbfc64979163e0f1f0582da07e952b33
 - name: ecomm-frontend
   newName: 009806198748.dkr.ecr.eu-north-1.amazonaws.com/ecomm-frontend
-  newTag: placeholder
+  newTag: f060823ddbfc64979163e0f1f0582da07e952b33
