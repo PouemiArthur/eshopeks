@@ -3,7 +3,7 @@ name: ecomm-eks
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "k8s/**", "clusters/**"]
+    paths-ignore: ["**.md", "clusters/**"]
   workflow_dispatch:
     inputs:
       action:
